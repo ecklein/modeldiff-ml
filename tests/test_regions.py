@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from modeldiff import ModelDiffConfig
 from modeldiff.analysis.regions import (
@@ -14,11 +15,42 @@ from modeldiff.analysis.regions import (
 
 
 def test_numeric_and_categorical_conditions_treat_missing_as_false() -> None:
-    X = pd.DataFrame({"number": [1.0, 2.0, np.nan], "kind": ["a", "b", None]})
+    X = pd.DataFrame(
+        {"number": [1.0, 2.0, np.nan], "kind": pd.Series(["a", "b", None], dtype=object)}
+    )
     assert Condition("number", "<=", 1.5).apply(X).tolist() == [True, False, False]
     assert Condition("number", ">", 1.5).apply(X).tolist() == [False, True, False]
+    assert Condition("number", "!=", 1.0).apply(X).tolist() == [False, True, False]
     assert Condition("kind", "==", "a").apply(X).tolist() == [True, False, False]
     assert Condition("kind", "!=", "a").apply(X).tolist() == [False, True, False]
+
+
+@pytest.mark.parametrize(
+    ("dtype", "low", "high"),
+    [("Float64", 1.0, 3.0), ("Int64", 1, 3), ("string", "a", "b"), ("boolean", False, True)],
+)
+@pytest.mark.parametrize(
+    ("operator", "expected"),
+    [
+        ("<=", [True, False, False]),
+        (">", [False, False, True]),
+        ("==", [True, False, False]),
+        ("!=", [False, False, True]),
+    ],
+)
+def test_nullable_conditions_exclude_missing_rows(
+    dtype: str,
+    low: float | int | str | bool,
+    high: float | int | str | bool,
+    operator: str,
+    expected: list[bool],
+) -> None:
+    X = pd.DataFrame({"value": pd.array([low, pd.NA, high], dtype=dtype)}, index=[7, 3, 7])
+
+    result = Condition("value", operator, low).apply(X)
+
+    assert result.dtype == np.dtype(bool)
+    assert result.tolist() == expected
 
 
 def test_generate_conditions_respects_support_and_category_limit() -> None:

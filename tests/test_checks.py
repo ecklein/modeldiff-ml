@@ -8,7 +8,7 @@ import pandas as pd
 import pytest
 
 import modeldiff
-from modeldiff import CheckDecisionPolicy, CheckSuite, ModelDiffConfig, SavedCheck
+from modeldiff import CheckDecisionPolicy, CheckMonitor, CheckSuite, ModelDiffConfig, SavedCheck
 from modeldiff.analysis.regions import Condition
 from modeldiff.result import ModelDiffReport, RegionResult
 
@@ -167,6 +167,34 @@ def test_fixed_check_fails_then_passes_without_rediscovery() -> None:
     assert passed.overall_status == "pass"
     assert passed.outcomes[0].loss_delta == pytest.approx(0.05)
     assert failed.outcomes[0].description == "x > 2"
+
+
+def test_checks_and_monitor_agree_on_membership_with_nullable_features() -> None:
+    X = pd.DataFrame(
+        {
+            "score": pd.array([3, pd.NA, 3, 3, 1, 3], dtype="Int64"),
+            "segment": pd.array(["y", "y", pd.NA, "x", "y", "z"], dtype="string"),
+        }
+    )
+    suite = _suite(
+        SavedCheck(
+            check_id="nullable",
+            name="Nullable features",
+            conditions=(Condition("score", ">", 2), Condition("segment", "!=", "x")),
+            max_loss_increase=0.2,
+            min_samples=2,
+            provenance={"source": "test"},
+        ),
+        metric="accuracy",
+    )
+    baseline = target = np.zeros(len(X))
+    candidate = np.array([0, 1, 1, 1, 1, 1])
+
+    check = modeldiff.evaluate_checks(suite, baseline, candidate, X, target).outcomes[0]
+    monitored = CheckMonitor(suite).update(baseline, candidate, X, target).outcomes[0]
+
+    assert check.support_count == monitored.support_count == 2
+    assert check.loss_delta == monitored.loss_delta == 0.5
 
 
 def test_delta_equal_to_tolerance_passes() -> None:

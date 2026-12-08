@@ -27,16 +27,17 @@ class Condition:
         series = X[self.feature]
         present = series.notna().to_numpy()
         if self.operator == "<=":
-            result = series.le(self.value).to_numpy()
+            result = series.le(self.value)
         elif self.operator == ">":
-            result = series.gt(self.value).to_numpy()
+            result = series.gt(self.value)
         elif self.operator == "==":
-            result = series.eq(self.value).to_numpy()
+            result = series.eq(self.value)
         elif self.operator == "!=":
-            result = series.ne(self.value).to_numpy()
+            result = series.ne(self.value)
         else:
             raise ValueError(f"unsupported condition operator: {self.operator}")
-        return np.asarray(result, dtype=bool) & present
+        # Nullable comparisons can produce pd.NA; ordinary != can match NaN.
+        return result.to_numpy(dtype=bool, na_value=False) & present
 
     def __str__(self) -> str:
         value = repr(self.value) if isinstance(self.value, str) else f"{self.value:.6g}"

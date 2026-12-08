@@ -45,4 +45,4 @@ __all__ = [
     "evaluate_checks",
     "make_split",
 ]
-__version__ = "0.5.0"
+__version__ = "0.5.1"

@@ -80,6 +80,32 @@ def test_stable_discovery_is_reproducible_and_keeps_validation_untouched() -> No
     assert first.split["strategy"] == "random"
 
 
+def test_stable_discovery_excludes_nullable_missing_rows() -> None:
+    X = pd.DataFrame({"risk": pd.array([1.0, 3.0, pd.NA] * 60, dtype="Float64")})
+    baseline = target = np.zeros(len(X))
+    candidate = np.tile([0.0, 0.75, 100.0], 60)
+    config, stability = _configs()
+
+    report = modeldiff.compare_stable_predictions(
+        baseline,
+        candidate,
+        X,
+        target,
+        "regression",
+        "mae",
+        config=config,
+        stability_config=stability,
+        validation_strategy="explicit",
+        discovery_indices=np.arange(90),
+        validation_indices=np.arange(90, 180),
+    )
+
+    assert report.regression_regions
+    region = report.regression_regions[0]
+    assert region.validation_support == 30
+    assert region.validation_delta == 0.75
+
+
 def test_stable_region_is_triaged_against_known_checks() -> None:
     X, y, baseline, candidate = _data()
     config, stability = _configs()

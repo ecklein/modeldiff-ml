@@ -6,8 +6,15 @@ on:
       - "v*"
 
 jobs:
+  checks:
+    name: Run checks
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
   build:
     name: Build distribution
+    needs: checks
     runs-on: ubuntu-latest
     permissions:
       contents: read

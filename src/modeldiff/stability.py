@@ -48,7 +48,8 @@ def _resample_rows(
         values = np.asarray(time_values, dtype=object)[discovery_rows]
         order = np.argsort(values, kind="stable")
         start = int(rng.integers(0, len(order) - count + 1))
-        return discovery_rows[order[start : start + count]]
+        window: np.ndarray = discovery_rows[order[start : start + count]]
+        return window
     return np.sort(rng.choice(discovery_rows, size=count, replace=False))
 
 

@@ -7,7 +7,7 @@ import json
 import math
 import numbers
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from html import escape
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -24,10 +24,29 @@ from modeldiff.checks import (
     loss_unit,
 )
 from modeldiff.metrics.base import observation_losses
+from modeldiff.statistics.confidence_sequences import (
+    BernsteinState,
+    hoeffding_radius,
+    normal_mixture_radius,
+)
 from modeldiff.utils import validate_inputs
 
-MONITOR_STATE_SCHEMA_VERSION = "1.0"
-MONITOR_RESULT_SCHEMA_VERSION = "1.0"
+MONITOR_STATE_SCHEMA_VERSION = "1.1"
+MONITOR_RESULT_SCHEMA_VERSION = "1.1"
+SUPPORTED_MONITOR_STATE_SCHEMA_VERSIONS = {"1.0", "1.1"}
+
+SequentialMethod = Literal["hoeffding", "normal_mixture", "empirical_bernstein"]
+# Identifiers written to results, and names shown in reports.
+_METHOD_IDENTIFIERS = {
+    "hoeffding": "time_uniform_hoeffding_alpha_spending",
+    "normal_mixture": "time_uniform_normal_mixture",
+    "empirical_bernstein": "time_uniform_empirical_bernstein",
+}
+_METHOD_LABELS = {
+    "hoeffding": "Hoeffding",
+    "normal_mixture": "normal-mixture",
+    "empirical_bernstein": "empirical Bernstein",
+}
 
 SequentialCheckStatus = Literal["pass", "fail", "continue", "insufficient_data"]
 SequentialOverallStatus = Literal[
@@ -48,16 +67,27 @@ def _finite_number(value: Any, name: str) -> float:
 class SequentialCheckPolicy:
     """Configuration for time-uniform saved-check decisions.
 
-    The confidence sequence uses two-sided Hoeffding bounds with an alpha-spending
-    schedule ``alpha / (n * (n + 1))``. This is conservative but valid at every
-    observation count under independent bounded observations.
+    Every method is valid at every observation count under independent bounded
+    observations. Choose one before monitoring starts; it is fixed in saved state.
+
+    - ``hoeffding`` spends ``alpha / (n * (n + 1))`` at each count. It is the
+      default and the most conservative.
+    - ``normal_mixture`` decides sooner than ``hoeffding`` in most settings and
+      suits deltas that vary over much of their allowed range.
+    - ``empirical_bernstein`` adapts to the observed variance and suits deltas
+      that are usually zero or small. It depends on the order of rows.
     """
 
     confidence_level: float = 0.95
     correction: Literal["bonferroni", "none"] = "bonferroni"
     loss_delta_bounds: tuple[float, float] | None = None
+    method: SequentialMethod = "hoeffding"
 
     def __post_init__(self) -> None:
+        if self.method not in _METHOD_IDENTIFIERS:
+            raise ValueError(
+                "method must be 'hoeffding', 'normal_mixture', or 'empirical_bernstein'"
+            )
         if not 0 < self.confidence_level < 1:
             raise ValueError("confidence_level must be between 0 and 1")
         if self.correction not in {"bonferroni", "none"}:
@@ -91,13 +121,14 @@ class SequentialCheckPolicy:
             "loss_delta_bounds": (
                 list(self.loss_delta_bounds) if self.loss_delta_bounds is not None else None
             ),
+            "method": self.method,
         }
 
     @classmethod
     def from_dict(cls, data: Any) -> SequentialCheckPolicy:
         if not isinstance(data, dict):
             raise ValueError("sequential policy must be an object")
-        required = {"confidence_level", "correction", "loss_delta_bounds"}
+        required = {"confidence_level", "correction", "loss_delta_bounds", "method"}
         missing = required - set(data)
         if missing:
             raise ValueError(
@@ -110,6 +141,7 @@ class SequentialCheckPolicy:
             confidence_level=data["confidence_level"],
             correction=data["correction"],
             loss_delta_bounds=tuple(bounds) if bounds is not None else None,
+            method=data["method"],
         )
 
 
@@ -119,15 +151,43 @@ class _Accumulator:
     baseline_loss_sum: float = 0.0
     candidate_loss_sum: float = 0.0
     loss_delta_sum: float = 0.0
+    bernstein: BernsteinState | None = None
 
     def to_dict(self, check_id: str) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "id": check_id,
             "support_count": self.support_count,
             "baseline_loss_sum": self.baseline_loss_sum,
             "candidate_loss_sum": self.candidate_loss_sum,
             "loss_delta_sum": self.loss_delta_sum,
         }
+        if self.bernstein is not None:
+            data["empirical_bernstein"] = self.bernstein.to_dict()
+        return data
+
+
+def _bernstein_from_dict(
+    data: Any, count: int, delta_sum: float, bounds: tuple[float, float]
+) -> BernsteinState:
+    """Load empirical Bernstein sums, rejecting values no monitor could produce."""
+    names = [item.name for item in fields(BernsteinState)]
+    if not isinstance(data, dict) or not set(names).issubset(data):
+        raise ValueError("empirical Bernstein monitor state is missing required fields")
+    state = BernsteinState(
+        **{name: _finite_number(data[name], f"empirical_bernstein {name}") for name in names}
+    )
+    lower, upper = bounds
+    tolerance = 1e-9 * max(1, count)
+    consistent = (
+        min(getattr(state, name) for name in names) >= 0
+        and (state.weight_sum > 0) == (count > 0)
+        and state.weighted_value_sum <= state.weight_sum + tolerance
+        and state.residual_sum <= count + tolerance
+        and abs(state.value_sum - (delta_sum - count * lower) / (upper - lower)) <= tolerance
+    )
+    if not consistent:
+        raise ValueError("empirical Bernstein monitor state is inconsistent")
+    return state
 
 
 @dataclass(frozen=True)
@@ -224,7 +284,7 @@ class SequentialCheckResult:
         data = {
             "schema_version": self.schema_version,
             "suite_schema_version": self.suite_schema_version,
-            "method": "time_uniform_hoeffding_alpha_spending",
+            "method": _METHOD_IDENTIFIERS[self.policy.method],
             "task": self.task,
             "metric": self.metric,
             "loss_unit": self.loss_unit,
@@ -265,6 +325,7 @@ class SequentialCheckResult:
             f"Task / metric: {self.task} / {self.metric}",
             f"Confidence level: {self.policy.confidence_level:.1%} "
             f"({self.policy.correction})",
+            f"Method: {_METHOD_LABELS[self.policy.method]}",
             f"Delta bounds: [{self.loss_delta_bounds[0]:.6g}, "
             f"{self.loss_delta_bounds[1]:.6g}]",
             "",
@@ -342,7 +403,7 @@ table{{width:100%;border-collapse:collapse}}th,td{{padding:9px;border-bottom:1px
 </style></head><body><h1>ModelDiff-ML Anytime-Valid Checks</h1>
 <p>Overall status: <strong>{escape(self.overall_status)}</strong> · Samples: {self.sample_count:,} · Confidence: {self.policy.confidence_level:.1%}</p>
 <table><thead><tr><th>Status</th><th>Check</th><th>Region</th><th>Support</th><th>Delta</th><th>Confidence sequence</th><th>Tolerance</th><th>Explanation</th></tr></thead><tbody>{rows}</tbody></table>
-<p>Time-uniform Hoeffding confidence sequences remain valid under repeated inspection, assuming independent observations and valid fixed bounds.</p>
+<p>Time-uniform {_METHOD_LABELS[self.policy.method]} confidence sequences remain valid under repeated inspection, assuming independent observations and valid fixed bounds.</p>
 </body></html>"""
         if path is not None:
             Path(path).write_text(rendered, encoding="utf-8")
@@ -380,13 +441,28 @@ class CheckMonitor:
         self.sample_count = int(self.sample_count)
         expected = {check.check_id for check in self.suite.checks}
         if not self._accumulators:
-            self._accumulators = {check_id: _Accumulator() for check_id in expected}
+            self._accumulators = {
+                check_id: _Accumulator(
+                    bernstein=(
+                        BernsteinState() if self.policy.method == "empirical_bernstein" else None
+                    )
+                )
+                for check_id in expected
+            }
         if set(self._accumulators) != expected:
             raise ValueError("monitor accumulators must match saved check IDs")
 
     @property
     def loss_delta_bounds(self) -> tuple[float, float]:
         return self.policy.resolve_bounds(self.suite)
+
+    @property
+    def _alpha(self) -> float:
+        """Error level available to each check."""
+        alpha = 1 - self.policy.confidence_level
+        if self.policy.correction == "bonferroni" and self.suite.checks:
+            alpha /= len(self.suite.checks)
+        return alpha
 
     def update(
         self,
@@ -395,7 +471,11 @@ class CheckMonitor:
         X: Any,
         y: Any,
     ) -> SequentialCheckResult:
-        """Atomically incorporate one labeled batch and return the new snapshot."""
+        """Atomically incorporate one labeled batch and return the new snapshot.
+
+        Rows must be in an order that does not depend on their outcomes, such as
+        arrival order. The empirical Bernstein method uses that order.
+        """
         frame, target, baseline, candidate = validate_inputs(
             X,
             y,
@@ -437,11 +517,17 @@ class CheckMonitor:
                     f"observed [{observed_min:.6g}, {observed_max:.6g}], "
                     f"configured [{lower:.6g}, {upper:.6g}]"
                 )
+            current = self._accumulators[check.check_id]
+            bernstein = current.bernstein
+            if bernstein is not None:
+                scaled = np.clip((region_delta - lower) / (upper - lower), 0, 1)
+                bernstein = bernstein.update(scaled, current.support_count, self._alpha)
             increments[check.check_id] = _Accumulator(
                 support_count=int(mask.sum()),
                 baseline_loss_sum=float(np.sum(baseline_loss[mask])),
                 candidate_loss_sum=float(np.sum(candidate_loss[mask])),
                 loss_delta_sum=float(np.sum(region_delta)),
+                bernstein=bernstein,
             )
         for check_id, increment in increments.items():
             accumulator = self._accumulators[check_id]
@@ -449,25 +535,26 @@ class CheckMonitor:
             accumulator.baseline_loss_sum += increment.baseline_loss_sum
             accumulator.candidate_loss_sum += increment.candidate_loss_sum
             accumulator.loss_delta_sum += increment.loss_delta_sum
+            accumulator.bernstein = increment.bernstein
         self.sample_count += len(frame)
         return self.result()
 
     def _confidence_sequence(
-        self, mean: float, count: int, alpha: float
+        self, accumulator: _Accumulator, mean: float
     ) -> tuple[float, float]:
         lower, upper = self.loss_delta_bounds
-        alpha_at_count = alpha / (count * (count + 1))
-        radius = (upper - lower) * math.sqrt(
-            math.log(2 / alpha_at_count) / (2 * count)
+        width = upper - lower
+        if accumulator.bernstein is not None:
+            low, high = accumulator.bernstein.interval(self._alpha)
+            return max(lower, lower + width * low), min(upper, lower + width * high)
+        radius_for = (
+            normal_mixture_radius if self.policy.method == "normal_mixture" else hoeffding_radius
         )
+        radius = radius_for(accumulator.support_count, self._alpha, width)
         return max(lower, mean - radius), min(upper, mean + radius)
 
     def result(self) -> SequentialCheckResult:
         """Return the current time-uniform monitoring snapshot without mutation."""
-        check_count = len(self.suite.checks)
-        alpha = 1 - self.policy.confidence_level
-        if self.policy.correction == "bonferroni" and check_count:
-            alpha /= check_count
         outcomes: list[SequentialCheckOutcome] = []
         for check in self.suite.checks:
             accumulator = self._accumulators[check.check_id]
@@ -481,7 +568,7 @@ class CheckMonitor:
                 baseline_mean = accumulator.baseline_loss_sum / count
                 candidate_mean = accumulator.candidate_loss_sum / count
                 mean_delta = accumulator.loss_delta_sum / count
-                interval = self._confidence_sequence(mean_delta, count, alpha)
+                interval = self._confidence_sequence(accumulator, mean_delta)
             else:
                 baseline_mean = candidate_mean = mean_delta = None
                 interval = None
@@ -577,7 +664,7 @@ class CheckMonitor:
         missing = required - set(data)
         if missing:
             raise ValueError(f"monitor state is missing fields: {', '.join(sorted(missing))}")
-        if data["schema_version"] != MONITOR_STATE_SCHEMA_VERSION:
+        if data["schema_version"] not in SUPPORTED_MONITOR_STATE_SCHEMA_VERSIONS:
             raise ValueError(
                 f"unsupported monitor-state schema version: {data['schema_version']!r}"
             )
@@ -590,7 +677,11 @@ class CheckMonitor:
             or int(data["sample_count"]) < 0
         ):
             raise ValueError("monitor sample_count must be a nonnegative integer")
-        policy = SequentialCheckPolicy.from_dict(data["policy"])
+        policy_data = data["policy"]
+        if data["schema_version"] == "1.0" and isinstance(policy_data, dict):
+            # State 1.0 predates the choice of method and always used Hoeffding bounds.
+            policy_data = {**policy_data, "method": "hoeffding"}
+        policy = SequentialCheckPolicy.from_dict(policy_data)
         lower_bound, upper_bound = policy.resolve_bounds(suite)
         if not isinstance(data["accumulators"], list):
             raise ValueError("monitor accumulators must be an array")
@@ -641,6 +732,16 @@ class CheckMonitor:
                 baseline_loss_sum=baseline_sum,
                 candidate_loss_sum=candidate_sum,
                 loss_delta_sum=delta_sum,
+                bernstein=(
+                    _bernstein_from_dict(
+                        item.get("empirical_bernstein"),
+                        int(count),
+                        delta_sum,
+                        (lower_bound, upper_bound),
+                    )
+                    if policy.method == "empirical_bernstein"
+                    else None
+                ),
             )
         return cls(
             suite=suite,

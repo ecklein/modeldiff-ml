@@ -160,6 +160,11 @@ def build_parser() -> argparse.ArgumentParser:
     monitor_parser.add_argument("--exclude", action="append", default=[])
     monitor_parser.add_argument("--confidence-level", type=float)
     monitor_parser.add_argument("--correction", choices=["bonferroni", "none"])
+    monitor_parser.add_argument(
+        "--method",
+        choices=["hoeffding", "normal_mixture", "empirical_bernstein"],
+        help="confidence sequence, fixed when state is created (default: hoeffding)",
+    )
     monitor_parser.add_argument("--loss-delta-lower", type=float)
     monitor_parser.add_argument("--loss-delta-upper", type=float)
     monitor_parser.add_argument("--html", type=Path)
@@ -355,6 +360,7 @@ def _run_monitor(args: argparse.Namespace) -> int:
         for value in (
             args.confidence_level,
             args.correction,
+            args.method,
             args.loss_delta_lower,
             args.loss_delta_upper,
         )
@@ -383,6 +389,7 @@ def _run_monitor(args: argparse.Namespace) -> int:
                 ),
                 correction="bonferroni" if args.correction is None else args.correction,
                 loss_delta_bounds=bounds,
+                method="hoeffding" if args.method is None else args.method,
             ),
         )
     data = pd.read_csv(args.data)

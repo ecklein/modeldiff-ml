@@ -41,8 +41,9 @@ The other three workflows build on that:
   overlap, and validates the survivors once. Optionally triages them against a known `CheckSuite`.
 - `checks.py`: `SavedCheck`/`CheckSuite` plus `evaluate_checks`, a one-shot gate with `observed` or
   `confidence` (bootstrap) decisions.
-- `sequential.py`: `CheckMonitor`, a resumable gate using time-uniform Hoeffding confidence
-  sequences. It stores only sums and counts, never rows.
+- `sequential.py`: `CheckMonitor`, a resumable gate using time-uniform confidence sequences:
+  Hoeffding (default), normal mixture or empirical Bernstein. The math is in
+  `statistics/confidence_sequences.py`. It stores only sums and counts, never rows.
 
 `cli.py` exposes these as `compare`, `stability`, `check` and `monitor`.
 
@@ -68,13 +69,14 @@ Search for callers before changing one.
 - **Monitor updates are atomic and chunk-invariant:** validate the whole batch before touching the
   accumulators. Regression metrics require explicit `loss_delta_bounds`.
 - **Sequential validity:** any new interval method must stay valid at every look, not only at a fixed
-  sample size.
+  sample size. Tuning constants must not change under saved monitor state, and each empirical
+  Bernstein weight may use only earlier rows.
 
 ## Serialized formats
 
 - Comparison reports, stability reports, check suites, check results, monitor state and monitor
   results each have their own `schema_version`. Bump only the one that changes, and keep 1.0 check
-  suites loadable.
+  suites and 1.0 monitor state loadable.
 - Check IDs hash the task, metric and conditions, and the monitor fingerprint hashes the whole suite
   dict. Changing `Condition.to_dict` or `CheckSuite.to_dict` breaks saved IDs or existing monitor
   state.
@@ -113,5 +115,6 @@ describe the study designs; `RESULTS.md` and `FOLLOWUP_RESULTS.md` record the fi
   match the saved JSON exactly.
 - `requirements.txt` pins the reference environment. matplotlib is not in the `dev` extra.
 - Tests: `python -m pytest benchmarks/release_gates/test_benchmark.py` and `test_followup.py`.
-- The alternative methods (normal mixture, empirical Bernstein, multinomial mixture) are exploratory
-  and not shipped in the package.
+- The benchmark's comparators are separate from the package's methods. In particular, its empirical
+  Bernstein updates once per batch, while the shipped one updates per row. The multinomial mixture is
+  not shipped.

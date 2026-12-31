@@ -137,6 +137,43 @@ def test_confidence_policy_distinguishes_pass_fail_and_inconclusive() -> None:
     assert 'skipped="1"' in inconclusive.to_junit_xml()
 
 
+def test_grouped_confidence_checks_resample_groups_and_require_enough() -> None:
+    suite = _suite(_saved_check(tolerance=0.0))
+    policy = CheckDecisionPolicy(method="confidence", n_bootstrap=500)
+    effects = np.linspace(-1.5, 1.9, 20)  # Mean 0.2, but varies widely by customer.
+    candidate = 10 + np.repeat(effects, 50)
+    n = len(candidate)
+    X = pd.DataFrame({"x": np.full(n, 3.0)})
+    groups = np.repeat([f"customer-{i}" for i in range(20)], 50)
+
+    def evaluate(
+        labels: np.ndarray | None, chosen: CheckDecisionPolicy
+    ) -> modeldiff.CheckOutcome:
+        result = modeldiff.evaluate_checks(
+            suite,
+            np.full(n, 10.0),
+            candidate,
+            X,
+            np.zeros(n),
+            decision_policy=chosen,
+            groups=labels,
+        )
+        return result.outcomes[0]
+
+    rows, grouped = evaluate(None, policy), evaluate(groups, policy)
+    assert rows.status != "inconclusive"
+    assert grouped.status == "inconclusive"
+    assert grouped.loss_delta == rows.loss_delta
+
+    few = evaluate(np.repeat(np.arange(4), n // 4), policy)
+    assert few.status == "insufficient_data"
+    assert "4 groups" in few.explanation
+    observed = CheckDecisionPolicy()
+    assert evaluate(groups, observed) == evaluate(None, observed)
+    with pytest.raises(ValueError, match="exactly"):
+        evaluate(groups[:3], policy)
+
+
 def test_user_can_update_one_checks_name_and_policy() -> None:
     suite = _suite(_saved_check())
     updated = suite.with_check_settings(

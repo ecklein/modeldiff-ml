@@ -15,7 +15,7 @@ from modeldiff.checks import CheckSuite
 from modeldiff.config import ModelDiffConfig, StabilityConfig
 from modeldiff.metrics.base import observation_losses
 from modeldiff.result import RegionResult, StabilityReport, StableRegionResult
-from modeldiff.splitting import SplitStrategy, make_split
+from modeldiff.splitting import SplitStrategy, encode_groups, make_split
 from modeldiff.statistics import benjamini_hochberg
 from modeldiff.utils import normalize_X, validate_inputs
 
@@ -285,6 +285,11 @@ def compare_stable_predictions(
         time_values=time_values,
     )
     X_validation = frame.iloc[split.validation_indices].reset_index(drop=True)
+    validation_groups = (
+        encode_groups(groups, len(frame))[split.validation_indices]
+        if validation_strategy == "group"
+        else None
+    )
     rng = np.random.default_rng(effective.random_state)
     warnings = base.warnings
     validated_regressions = _validate_regions(
@@ -296,6 +301,7 @@ def compare_stable_predictions(
         effective,
         rng,
         warnings,
+        groups=validation_groups,
     )
     validated_improvements = _validate_regions(
         [region for region, _ in selected_improvements],
@@ -306,6 +312,7 @@ def compare_stable_predictions(
         effective,
         rng,
         warnings,
+        groups=validation_groups,
     )
     validated = [*validated_regressions, *validated_improvements]
     q_values = benjamini_hochberg([region.p_value for region in validated])

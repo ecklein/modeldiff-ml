@@ -316,6 +316,8 @@ def test_monitor_cli_creates_resumes_and_reports_state(tmp_path: Path) -> None:
             "-1",
             "--loss-delta-upper",
             "1",
+            "--method",
+            "empirical_bernstein",
         ]
     )
     second = main(
@@ -332,6 +334,7 @@ def test_monitor_cli_creates_resumes_and_reports_state(tmp_path: Path) -> None:
     assert first == second == 0
     assert json.loads(state.read_text())["sample_count"] == 10_000
     assert json.loads(result_json.read_text())["overall_status"] == "pass"
+    assert json.loads(result_json.read_text())["policy"]["method"] == "empirical_bernstein"
     assert "anytime-valid checks" in junit.read_text()
 
 
@@ -374,5 +377,6 @@ def test_monitor_cli_rejects_missing_initial_suite_and_policy_changes(
         )
         == 1
     )
+    assert main([*common, "--method", "normal_mixture"]) == 2
     assert main([*common, "--confidence-level", "0.9"]) == 2
     assert "only be set when creating" in capsys.readouterr().err  # type: ignore[attr-defined]

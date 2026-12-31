@@ -343,9 +343,34 @@ the suite's numerical epsilon. Regression losses are not intrinsically bounded, 
 require explicit finite `loss_delta_bounds`. A batch is rejected atomically if a matching
 observation falls outside those bounds; no partial state is retained.
 
-The implementation uses a two-sided Hoeffding confidence sequence with a summable alpha-spending
-schedule and optional Bonferroni correction across the complete suite. It is intentionally
-conservative and requires no parametric distribution assumption. The monitor state contains the
+### Choosing a monitoring method
+
+`SequentialCheckPolicy(method=...)` selects the confidence sequence. All three have the same
+guarantee; they differ in how many labels they need.
+
+| Method | Use it when |
+| --- | --- |
+| `hoeffding` (default) | You want the most conservative option, or results that match earlier releases |
+| `normal_mixture` | Deltas often use much of their allowed range, such as two classifiers that disagree on most rows |
+| `empirical_bernstein` | Most deltas are zero or small, such as two classifiers that usually agree |
+
+The table shows how often each method caught a 12-point accuracy drop within the first 500 matching
+rows, with a two-point tolerance, across 1,000 simulated streams:
+
+| Share of matching rows where the models disagree | `hoeffding` | `normal_mixture` | `empirical_bernstein` |
+| --- | ---: | ---: | ---: |
+| 26% | 0% | 7% | 85% |
+| 80% | <1% | 27% | 21% |
+
+No method is best everywhere. Choose one before looking at any monitoring data: running several and
+keeping the first to decide loses the guarantee. The method is saved in the monitor state and cannot
+change when it resumes. `empirical_bernstein` also depends on the order of rows, so submit them in an
+order unrelated to their outcomes, such as arrival order. Batch boundaries never affect any method.
+
+The Hoeffding sequence uses a summable alpha-spending schedule. The normal mixture is Equation 14 of
+Howard et al., and the empirical Bernstein sequence is Theorem 2 of
+[Waudby-Smith and Ramdas](https://arxiv.org/abs/2010.09686). Bonferroni correction across the suite
+is optional, and no method assumes a parametric distribution. The monitor state contains the
 suite, policy, sufficient statistics, and a suite fingerprint. Updates are chunk-invariant and the
 state file is replaced atomically after a successful CLI update.
 
@@ -454,6 +479,9 @@ modeldiff-ml monitor \
   --junit monitor-result.xml
 ```
 
+Add `--method normal_mixture` or `--method empirical_bernstein` to choose a faster confidence
+sequence when creating the state.
+
 Later updates only need the state and new batch:
 
 ```bash
@@ -504,8 +532,9 @@ slices. Missing feature values are never imputed; a missing value does not match
 
 Standard comparison reports retain schema `1.0`. Stability reports, newly saved check suites, and
 check evaluation results use schema `1.1`. Anytime-valid monitor state and result snapshots each use
-their own schema `1.0`. Version `1.0` check suites remain loadable and use the observed decision
-policy. Serialized artifacts contain no model objects, raw observations, or original sample IDs.
+their own schema `1.1`. Version `1.0` check suites remain loadable and use the observed decision
+policy. Version `1.0` monitor state remains loadable, continues with the Hoeffding method, and is
+saved as `1.1`. Serialized artifacts contain no model objects, raw observations, or original sample IDs.
 Unavailable numeric results are represented as `null`, never `NaN` or infinity.
 
 ## Examples

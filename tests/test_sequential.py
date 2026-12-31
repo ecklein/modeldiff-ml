@@ -15,6 +15,7 @@ from modeldiff import (
     SequentialCheckPolicy,
 )
 from modeldiff.analysis.regions import Condition
+from modeldiff.statistics.confidence_sequences import BernsteinState
 
 
 def _suite(*, tolerance: float = 0.5, minimum: int = 1, metric: str = "mae") -> CheckSuite:
@@ -39,23 +40,27 @@ def _batch(candidate: np.ndarray) -> tuple[np.ndarray, np.ndarray, pd.DataFrame,
     return np.zeros(n), candidate, pd.DataFrame({"x": np.arange(n)}), np.zeros(n)
 
 
+METHODS = ("hoeffding", "normal_mixture", "empirical_bernstein")
+
+
 def _regression_monitor(
-    *, tolerance: float = 0.5, minimum: int = 1
+    *, tolerance: float = 0.5, minimum: int = 1, method: str = "hoeffding"
 ) -> CheckMonitor:
     return CheckMonitor(
         _suite(tolerance=tolerance, minimum=minimum),
-        SequentialCheckPolicy(loss_delta_bounds=(-1, 1)),
+        SequentialCheckPolicy(loss_delta_bounds=(-1, 1), method=method),
     )
 
 
+@pytest.mark.parametrize("method", METHODS)
 @pytest.mark.parametrize(
     ("candidate_value", "expected"),
     [(0.25, "pass"), (0.75, "fail"), (0.50, "continue")],
 )
 def test_monitor_reaches_time_uniform_decisions(
-    candidate_value: float, expected: str
+    candidate_value: float, expected: str, method: str
 ) -> None:
-    monitor = _regression_monitor()
+    monitor = _regression_monitor(method=method)
     baseline, candidate, X, y = _batch(np.full(5000, candidate_value))
 
     result = monitor.update(baseline, candidate, X, y)
@@ -66,14 +71,16 @@ def test_monitor_reaches_time_uniform_decisions(
     assert result.outcomes[0].confidence_sequence is not None
 
 
-def test_monitor_is_chunk_invariant_and_supports_single_row_batches() -> None:
+@pytest.mark.parametrize("method", METHODS)
+def test_monitor_is_chunk_invariant_and_supports_single_row_batches(method: str) -> None:
     values = np.r_[np.zeros(2500), np.full(2500, 0.25)]
-    one_batch = _regression_monitor()
-    many_batches = _regression_monitor()
+    one_batch = _regression_monitor(method=method)
+    many_batches = _regression_monitor(method=method)
 
     baseline, candidate, X, y = _batch(values)
     one_result = one_batch.update(baseline, candidate, X, y)
-    for indices in np.array_split(np.arange(len(values)), 100):
+    batches = [np.arange(1), np.arange(1, 2), *np.array_split(np.arange(2, len(values)), 99)]
+    for indices in batches:
         many_batches.update(
             baseline[indices],
             candidate[indices],
@@ -114,8 +121,51 @@ def test_monitor_state_round_trip_and_tamper_detection(tmp_path: Path) -> None:
         CheckMonitor.from_dict(invalid_sum)
 
 
-def test_bound_violation_is_atomic_and_only_checks_matching_rows() -> None:
+def test_state_10_resumes_with_hoeffding_and_state_11_requires_a_method() -> None:
     monitor = _regression_monitor()
+    monitor.update(*_batch(np.full(100, 0.25)))
+    old = monitor.to_dict()
+    old["schema_version"] = "1.0"
+    del old["policy"]["method"]
+
+    resumed = CheckMonitor.from_dict(old)
+
+    assert resumed.policy.method == "hoeffding"
+    assert resumed.to_dict() == monitor.to_dict()
+    assert monitor.to_dict()["schema_version"] == "1.1"
+    with pytest.raises(ValueError, match="missing fields: method"):
+        CheckMonitor.from_dict({**old, "schema_version": "1.1"})
+    with pytest.raises(ValueError, match="method must be"):
+        SequentialCheckPolicy(method="unknown")  # type: ignore[arg-type]
+
+
+def test_empirical_bernstein_state_round_trips_and_rejects_tampering() -> None:
+    monitor = _regression_monitor(method="empirical_bernstein")
+    values = np.random.default_rng(8).choice([-1.0, 0.0, 1.0], size=200, p=[0.1, 0.7, 0.2])
+    baseline, candidate, y = np.ones(200), 1 + values, np.zeros(200)
+    X = pd.DataFrame({"x": np.arange(200)})
+    monitor.update(baseline, candidate, X, y)
+
+    loaded = CheckMonitor.from_json(monitor.to_json())
+    assert loaded.to_dict() == monitor.to_dict()
+    # Resuming from disk must give exactly what an uninterrupted monitor gives.
+    assert loaded.update(baseline, candidate, X, y) == monitor.update(baseline, candidate, X, y)
+
+    for name, value in (("value_sum", 0.0), ("penalty_sum", -1.0), ("weight_sum", 0.0)):
+        tampered = monitor.to_dict()
+        tampered["accumulators"][0]["empirical_bernstein"][name] = value
+        with pytest.raises(ValueError, match="inconsistent"):
+            CheckMonitor.from_dict(tampered)
+    missing = monitor.to_dict()
+    del missing["accumulators"][0]["empirical_bernstein"]
+    with pytest.raises(ValueError, match="empirical Bernstein monitor state is missing"):
+        CheckMonitor.from_dict(missing)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_bound_violation_is_atomic_and_only_checks_matching_rows(method: str) -> None:
+    monitor = _regression_monitor(method=method)
+    monitor.update(*_batch(np.full(10, 0.2)))
     before = monitor.to_json()
     baseline, candidate, X, y = _batch(np.full(10, 2.0))
     with pytest.raises(ValueError, match="outside configured bounds"):
@@ -180,6 +230,67 @@ def test_confidence_sequence_matches_documented_alpha_spending_formula() -> None
     )
 
 
+def test_normal_mixture_matches_published_formula() -> None:
+    monitor = _regression_monitor(method="normal_mixture")
+    outcome = monitor.update(*_batch(np.full(400, 0.25))).outcomes[0]
+    # Deltas in [-1, 1] have sub-Gaussian scale 1, so intrinsic time equals the count.
+    radius = math.sqrt((400 + 64) * math.log((400 + 64) / (0.05**2 * 64))) / 400
+    assert outcome.confidence_sequence == pytest.approx((0.25 - radius, 0.25 + radius))
+
+
+def test_empirical_bernstein_matches_row_by_row_reference() -> None:
+    values = np.random.default_rng(2).choice([0.0, 0.5, 1.0], size=300, p=[0.1, 0.7, 0.2])
+    log_term = math.log(2 / 0.05)
+    mean, variance, value_sum, residual_sum = 0.5, 0.25, 0.0, 0.0
+    weight_sum = weighted_sum = penalty = 0.0
+    for t, value in enumerate(values, start=1):
+        weight = min(0.5, math.sqrt(2 * log_term / (variance * t * math.log(t + 1))))
+        weight_sum += weight
+        weighted_sum += weight * value
+        penalty += (value - mean) ** 2 * (-math.log(1 - weight) - weight)
+        value_sum += value
+        mean = (0.5 + value_sum) / (t + 1)
+        residual_sum += (value - mean) ** 2
+        variance = (0.25 + residual_sum) / (t + 1)
+    radius = (log_term + penalty) / weight_sum
+    expected = (weighted_sum / weight_sum - radius, weighted_sum / weight_sum + radius)
+
+    assert BernsteinState().update(values, 0, 0.05).interval(0.05) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_sequences_rescale_with_the_loss_unit(method: str) -> None:
+    deltas = np.random.default_rng(4).uniform(0, 1, size=500)
+    intervals = []
+    for scale in (1.0, 100.0):
+        monitor = CheckMonitor(
+            _suite(),
+            SequentialCheckPolicy(loss_delta_bounds=(-scale, scale), method=method),
+        )
+        interval = monitor.update(*_batch(deltas * scale)).outcomes[0].confidence_sequence
+        assert interval is not None
+        intervals.append(np.array(interval) / scale)
+    assert intervals[0] == pytest.approx(intervals[1])
+
+
+def test_faster_methods_decide_when_hoeffding_cannot() -> None:
+    # The candidate is worse on 19% of rows and better on 7%, a 12-point drop.
+    rng = np.random.default_rng(6)
+    values = rng.choice([-1.0, 0.0, 1.0], size=2000, p=[0.07, 0.74, 0.19])
+    statuses = {}
+    for method in METHODS:
+        monitor = _regression_monitor(tolerance=0.02, method=method)
+        result = monitor.update(
+            np.ones(2000), 1 + values, pd.DataFrame({"x": np.arange(2000)}), np.zeros(2000)
+        )
+        statuses[method] = result.overall_status
+    assert statuses == {
+        "hoeffding": "continue",
+        "normal_mixture": "fail",
+        "empirical_bernstein": "fail",
+    }
+
+
 def test_bonferroni_produces_simultaneous_wider_sequences() -> None:
     base_check = _suite().checks[0]
     suite = CheckSuite(
@@ -220,10 +331,11 @@ def test_bonferroni_produces_simultaneous_wider_sequences() -> None:
     assert corrected_interval[1] > uncorrected_interval[1]
 
 
-def test_repeated_inspection_does_not_false_fail_at_the_tolerance() -> None:
+@pytest.mark.parametrize("method", METHODS)
+def test_repeated_inspection_does_not_false_fail_at_the_tolerance(method: str) -> None:
     rng = np.random.default_rng(19)
     for _ in range(25):
-        monitor = _regression_monitor(tolerance=0.5)
+        monitor = _regression_monitor(tolerance=0.5, method=method)
         for _ in range(10):
             values = rng.choice([0.0, 1.0], size=100)
             baseline, candidate, X, y = _batch(values)
@@ -258,4 +370,7 @@ def test_monitor_outputs_escape_html_and_emit_junit(tmp_path: Path) -> None:
 
     assert "<script>" not in html
     assert "&lt;script&gt;" in html
+    assert "Time-uniform Hoeffding" in html
+    assert result.to_dict()["method"] == "time_uniform_hoeffding_alpha_spending"
+    assert "Method: Hoeffding" in result.summary()
     assert 'name="modeldiff-ml anytime-valid checks"' in junit

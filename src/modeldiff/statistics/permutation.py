@@ -6,6 +6,8 @@ from typing import Literal
 
 import numpy as np
 
+from .grouping import group_totals
+
 Alternative = Literal["two-sided", "greater", "less"]
 
 
@@ -14,8 +16,12 @@ def sign_flip_test(
     n_permutations: int = 2000,
     alternative: Alternative = "two-sided",
     random_state: int | np.random.Generator | None = None,
+    groups: np.ndarray | None = None,
 ) -> float:
-    """Test paired mean differences by randomly flipping their signs."""
+    """Test paired mean differences by randomly flipping their signs.
+
+    When ``groups`` labels the rows, every row in a group is flipped together.
+    """
     values = np.asarray(delta, dtype=float)
     if values.ndim != 1 or values.size == 0:
         raise ValueError("delta must be a non-empty one-dimensional array")
@@ -26,6 +32,9 @@ def sign_flip_test(
         if isinstance(random_state, np.random.Generator)
         else np.random.default_rng(random_state)
     )
+    if groups is not None:
+        # The row count is the same under every flip, so group sums are sufficient.
+        values, _ = group_totals(values, groups)
     observed = float(np.mean(values))
     extreme = 0
     batch_size = max(1, min(n_permutations, 1_000_000 // values.size))

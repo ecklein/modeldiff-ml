@@ -17,8 +17,13 @@ from modeldiff.analysis.regions import Region, discover_regions
 from modeldiff.config import ModelDiffConfig
 from modeldiff.metrics.base import observation_losses, primary_metric_value
 from modeldiff.result import ModelDiffReport, RegionResult
-from modeldiff.splitting import SplitStrategy, make_split
-from modeldiff.statistics import benjamini_hochberg, bootstrap_mean_ci, sign_flip_test
+from modeldiff.splitting import SplitStrategy, encode_groups, make_split
+from modeldiff.statistics import (
+    MIN_RELIABLE_GROUPS,
+    benjamini_hochberg,
+    bootstrap_mean_ci,
+    sign_flip_test,
+)
 from modeldiff.utils import normalize_X, validate_inputs
 
 
@@ -31,7 +36,9 @@ def _validate_regions(
     config: ModelDiffConfig,
     rng: np.random.Generator,
     warnings: list[str],
+    groups: np.ndarray | None = None,
 ) -> list[RegionResult]:
+    """Evaluate fixed regions on validation rows, resampling whole groups when given."""
     results: list[RegionResult] = []
     delta = candidate_loss - baseline_loss
     for region in regions:
@@ -43,18 +50,26 @@ def _validate_regions(
         if support < 5:
             warnings.append(f"Region has fewer than five validation observations: {region}")
         region_delta = delta[mask]
+        region_groups = groups[mask] if groups is not None else None
+        if region_groups is not None and len(np.unique(region_groups)) < MIN_RELIABLE_GROUPS:
+            warnings.append(
+                f"Region has fewer than {MIN_RELIABLE_GROUPS} validation groups; its confidence "
+                f"interval may be too narrow: {region}"
+            )
         alternative: Literal["greater", "less"] = "greater" if direction == "regression" else "less"
         ci = bootstrap_mean_ci(
             region_delta,
             n_bootstrap=config.n_bootstrap,
             confidence_level=config.confidence_level,
             random_state=rng,
+            groups=region_groups,
         )
         p_value = sign_flip_test(
             region_delta,
             n_permutations=config.n_permutations,
             alternative=alternative,
             random_state=rng,
+            groups=region_groups,
         )
         results.append(
             RegionResult(
@@ -98,6 +113,7 @@ def compare_predictions(
     Positive loss deltas mean the candidate is worse. Regions are discovered on
     one partition and statistically evaluated on the independent holdout. Use
     group or time splitting when random rows would leak related observations.
+    Group splitting also makes intervals and p-values resample whole groups.
     """
     effective_config = config or ModelDiffConfig()
     if random_state is not None:
@@ -153,6 +169,11 @@ def compare_predictions(
     )
     discovery_rows = split.discovery_indices
     validation_rows = split.validation_indices
+    validation_groups = (
+        encode_groups(groups, len(frame))[validation_rows]
+        if validation_strategy == "group"
+        else None
+    )
     X_discovery = frame.iloc[discovery_rows].reset_index(drop=True)
     X_validation = frame.iloc[validation_rows].reset_index(drop=True)
     discovery_delta = delta[discovery_rows]
@@ -182,6 +203,7 @@ def compare_predictions(
         effective_config,
         rng,
         warnings,
+        groups=validation_groups,
     )
     validated += _validate_regions(
         discovered_improvements,
@@ -192,6 +214,7 @@ def compare_predictions(
         effective_config,
         rng,
         warnings,
+        groups=validation_groups,
     )
     q_values = benjamini_hochberg([region.p_value for region in validated])
     validated = [

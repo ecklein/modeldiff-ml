@@ -174,6 +174,11 @@ report = compare_predictions(
 )
 ```
 
+Confidence intervals and p-values then resample whole groups instead of rows, because rows from the
+same customer are not independent evidence. Many rows from a few customers therefore give wide
+intervals, and a region with fewer than 10 validation groups adds a warning to the report. A region
+with only one group has no finite interval.
+
 A chronological comparison uses earlier observations for discovery and later observations for
 validation:
 
@@ -281,6 +286,11 @@ result = modeldiff.evaluate_checks(
 result.to_junit_xml("modeldiff-checks.xml")
 ```
 
+When several rows belong to the same customer, patient, or device, pass `groups=customer_ids` so
+confidence decisions resample whole groups. Without it, intervals treat every row as independent and
+can be far too narrow. A check that matches fewer than 10 groups returns `insufficient_data`.
+Observed decisions use no interval, so groups do not affect them.
+
 ## Evaluate checks repeatedly without statistical peeking
 
 Fixed-sample confidence intervals are not designed to be recomputed after every new batch and
@@ -339,7 +349,8 @@ conservative and requires no parametric distribution assumption. The monitor sta
 suite, policy, sufficient statistics, and a suite fingerprint. Updates are chunk-invariant and the
 state file is replaced atomically after a successful CLI update.
 
-Time-uniform validity does not make arbitrary production data safe to reuse. Do not submit duplicate
+Time-uniform validity does not make arbitrary production data safe to reuse. Monitors have no
+`groups` option, so do not use one when rows within a group are correlated. Do not submit duplicate
 observations, change a saved region after monitoring starts, or use the guarantee across an
 unmodeled distribution change. The method follows the confidence-sequence framework described by
 [Howard et al.](https://doi.org/10.1214/20-AOS1991).
@@ -458,6 +469,9 @@ Monitor exit code `0` means every nonempty check passed. Exit code `1` covers `f
 `insufficient_data`, or an empty suite. Exit code `2` indicates invalid state, bounds, inputs, or
 usage. Policy and bounds are fixed when state is created and cannot be changed when it is resumed.
 
+Add `--group-column COLUMN` to `check` to resample whole groups in confidence decisions. The column
+is excluded from the features.
+
 The `check` command reads the task, metric, classification threshold, and epsilon from the suite.
 Exit code `0` means every check in a nonempty suite passed. Exit code `1` covers a failed or
 inconclusive check, insufficient data, or an empty suite. Exit code `2` indicates invalid usage,
@@ -475,7 +489,7 @@ ModelDiff-ML keeps selection and evaluation separate.
 5. Highly overlapping regions are removed using Jaccard similarity.
 6. Selected conditions are applied unchanged to the validation partition.
 7. Validation effects receive percentile bootstrap intervals, paired sign flip p-values, and
-   Benjamini–Hochberg adjusted q-values.
+   Benjamini–Hochberg adjusted q-values. Group splits resample and flip whole groups.
 
 This separation matters. Choosing a threshold and reporting a p-value from the same rows would
 understate selection bias. Independent validation is a practical first defense, although it does

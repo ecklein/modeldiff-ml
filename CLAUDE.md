@@ -16,7 +16,8 @@ The project uses a uv-managed `.venv` (it has no `pip`; use `uv pip install -e '
 .venv/bin/mypy src                                              # strict mode
 ```
 
-- Run all three before finishing a change. No CI does it: the only workflow publishes to PyPI.
+- Run all three before finishing a change. CI runs them on Python 3.11 and
+  3.14 for pull requests and pushes to `main`.
 - `ruff format` is not enforced and some files don't conform. Don't reformat files wholesale in an
   unrelated change.
 - `examples/classification_example.py` rewrites the tracked `examples/classification_report.html`.
@@ -54,6 +55,8 @@ Search for callers before changing one.
 - **Sign:** delta = candidate loss - baseline loss, so positive always means the candidate is worse.
 - **Validation rows never influence discovery**, including thresholds, resampling and clustering.
   Group and time structure must be respected in resampling as well as in the outer split.
+- **Groups are the unit of evidence:** with a group split, or `groups=` in `evaluate_checks`,
+  bootstrap and sign-flip inference resample whole groups. `CheckMonitor` has no group support.
 - **RMSE:** only the overall metric is square-rooted. Regions, checks and tolerances use mean squared
   error.
 - **Missing values never match a condition**, including `!=`. `Condition.apply` must also handle
@@ -91,7 +94,7 @@ Search for callers before changing one.
 ## Releasing
 
 Bump the version in both `pyproject.toml` and `src/modeldiff/__init__.py`. Pushing a `v*` tag
-publishes to PyPI immediately, with no test step first.
+runs the CI checks and publishes to PyPI if they pass.
 
 ## Benchmarks
 

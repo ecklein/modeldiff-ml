@@ -226,6 +226,22 @@ def test_check_cli_writes_junit_for_confidence_gate(tmp_path: Path) -> None:
     assert '<testsuite name="modeldiff-ml saved checks"' in junit.read_text()
 
 
+def test_check_cli_group_column_resamples_groups(tmp_path: Path) -> None:
+    checks, data, output = (tmp_path / name for name in ("checks.json", "data.csv", "out.json"))
+    _suite().to_json(checks)
+    n = 200
+    frame = pd.DataFrame({"x": np.full(n, 3), "y": 0.0, "old": 0.0, "new": 0.5})
+    frame["customer"] = np.repeat(["a", "b"], n // 2)
+    frame.to_csv(data, index=False)
+    args = ["--decision", "confidence", "--bootstrap", "50", "--json", str(output)]
+
+    assert main(_check_args(checks, data, *args)) == 1
+    assert json.loads(output.read_text())["overall_status"] == "fail"
+    assert main(_check_args(checks, data, *args, "--group-column", "customer")) == 1
+    assert json.loads(output.read_text())["overall_status"] == "insufficient_data"
+    assert main(_check_args(checks, data, "--group-column", "absent")) == 2
+
+
 def test_stability_cli_runs_stable_comparison(tmp_path: Path, monkeypatch: object) -> None:
     import modeldiff.cli as cli
 

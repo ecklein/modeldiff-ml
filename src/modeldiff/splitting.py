@@ -47,6 +47,15 @@ def _check_length(values: Any, name: str, n_samples: int) -> np.ndarray:
     return array
 
 
+def encode_groups(groups: Any, n_samples: int) -> np.ndarray:
+    """Validate group labels and return one integer code per row."""
+    group_array = _check_length(groups, "groups", n_samples)
+    if bool(np.asarray(pd.isna(group_array)).any()):
+        raise ValueError("groups cannot contain missing values")
+    codes, _ = pd.factorize(group_array, sort=False)
+    return np.asarray(codes, dtype=np.intp)
+
+
 def _partition_warnings(
     discovery_count: int,
     validation_count: int,
@@ -169,14 +178,11 @@ def make_split(
     if strategy == "group":
         if groups is None:
             raise ValueError("groups are required for the 'group' strategy")
-        group_array = _check_length(groups, "groups", n_samples)
-        if bool(np.asarray(pd.isna(group_array)).any()):
-            raise ValueError("groups cannot contain missing values")
-        codes, unique_groups = pd.factorize(group_array, sort=False)
-        if len(unique_groups) < 2:
+        codes = encode_groups(groups, n_samples)
+        counts = np.bincount(codes)
+        if len(counts) < 2:
             raise ValueError("at least two distinct groups are required to create a split")
-        counts = np.bincount(codes, minlength=len(unique_groups))
-        group_order = np.random.default_rng(random_state).permutation(len(unique_groups))
+        group_order = np.random.default_rng(random_state).permutation(len(counts))
         boundary = _best_boundary(np.cumsum(counts[group_order]), target)
         discovery_group_codes = group_order[:boundary]
         discovery_mask = np.isin(codes, discovery_group_codes)
@@ -185,7 +191,7 @@ def make_split(
             np.flatnonzero(~discovery_mask),
             strategy,
             discovery_fraction,
-            {"random_state": random_state, "group_count": len(unique_groups)},
+            {"random_state": random_state, "group_count": len(counts)},
         )
 
     if strategy == "time":

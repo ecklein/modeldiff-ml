@@ -17,6 +17,8 @@ import pandas as pd
 
 from modeldiff.analysis.regions import Condition
 from modeldiff.metrics.base import observation_losses
+from modeldiff.splitting import encode_groups
+from modeldiff.statistics import MIN_RELIABLE_GROUPS, bootstrap_mean_ci
 from modeldiff.utils import VALID_METRICS, VALID_TASKS, python_value, validate_inputs
 
 if TYPE_CHECKING:
@@ -631,12 +633,18 @@ def evaluate_checks(
     y: Any,
     *,
     decision_policy: CheckDecisionPolicy | None = None,
+    groups: Any | None = None,
 ) -> CheckEvaluationResult:
     """Evaluate fixed saved conditions without discovery or optimization.
 
     Confidence decisions fail only when the entire interval exceeds tolerance,
     pass only when the entire interval is within tolerance, and otherwise return
     ``inconclusive``. Bonferroni correction provides simultaneous suite coverage.
+
+    Pass ``groups`` when several rows belong to the same customer, device, or other
+    unit. Confidence decisions then resample whole groups, and a check matching fewer
+    than 10 groups is ``insufficient_data``. Observed decisions use no interval, so
+    groups do not affect them.
     """
     suite = checks if isinstance(checks, CheckSuite) else CheckSuite.load(checks)
     policy = decision_policy or suite.decision_policy
@@ -666,8 +674,23 @@ def evaluate_checks(
     )
     for check in suite.checks:
         _validate_feature_schema(frame, check)
+    group_codes = encode_groups(groups, len(frame)) if groups is not None else None
+
+    def support_problem(check: SavedCheck, mask: np.ndarray) -> str | None:
+        support = int(mask.sum())
+        if support < check.min_samples:
+            return f"Matched {support} observations; at least {check.min_samples} are required."
+        if group_codes is not None and policy.method == "confidence":
+            group_count = len(np.unique(group_codes[mask]))
+            if group_count < MIN_RELIABLE_GROUPS:
+                return (
+                    f"Matched {group_count} groups; at least {MIN_RELIABLE_GROUPS} are "
+                    "required for a confidence decision."
+                )
+        return None
+
     evaluated_count = sum(
-        int(_check_mask(frame, check).sum()) >= check.min_samples for check in suite.checks
+        support_problem(check, _check_mask(frame, check)) is None for check in suite.checks
     )
     simultaneous_level = policy.confidence_level
     interval_level = policy.confidence_level
@@ -679,7 +702,8 @@ def evaluate_checks(
         mask = _check_mask(frame, check)
         support = int(mask.sum())
         fraction = support / len(frame)
-        if support < check.min_samples:
+        problem = support_problem(check, mask)
+        if problem is not None:
             outcomes.append(
                 CheckOutcome(
                     check_id=check.check_id,
@@ -693,10 +717,7 @@ def evaluate_checks(
                     max_loss_increase=check.max_loss_increase,
                     min_samples=check.min_samples,
                     status="insufficient_data",
-                    explanation=(
-                        f"Matched {support} observations; at least "
-                        f"{check.min_samples} are required."
-                    ),
+                    explanation=problem,
                     decision_method=policy.method,
                     simultaneous_confidence_level=(
                         simultaneous_level if policy.method == "confidence" else None
@@ -709,13 +730,12 @@ def evaluate_checks(
         delta = candidate_mean - baseline_mean
         interval: tuple[float, float] | None = None
         if policy.method == "confidence":
-            from modeldiff.statistics import bootstrap_mean_ci
-
             interval = bootstrap_mean_ci(
                 candidate_loss[mask] - baseline_loss[mask],
                 n_bootstrap=policy.n_bootstrap,
                 confidence_level=interval_level,
                 random_state=rng,
+                groups=group_codes[mask] if group_codes is not None else None,
             )
             if interval[0] > check.max_loss_increase:
                 status: CheckStatus = "fail"

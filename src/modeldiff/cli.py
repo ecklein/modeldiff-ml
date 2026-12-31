@@ -127,6 +127,10 @@ def build_parser() -> argparse.ArgumentParser:
     check_parser.add_argument("--baseline-pred", required=True)
     check_parser.add_argument("--candidate-pred", required=True)
     check_parser.add_argument("--exclude", action="append", default=[])
+    check_parser.add_argument(
+        "--group-column",
+        help="group identifier; confidence decisions resample whole groups",
+    )
     check_parser.add_argument("--html", type=Path)
     check_parser.add_argument("--json", type=Path)
     check_parser.add_argument("--junit", type=Path)
@@ -245,6 +249,8 @@ def _run_check(args: argparse.Namespace) -> int:
     suite = CheckSuite.load(args.checks)
     data = pd.read_csv(args.data)
     required = {args.target, args.baseline_pred, args.candidate_pred}
+    if args.group_column is not None:
+        required.add(args.group_column)
     missing = required - set(data.columns)
     if missing:
         raise ValueError(f"missing columns: {', '.join(sorted(missing))}")
@@ -268,6 +274,7 @@ def _run_check(args: argparse.Namespace) -> int:
         features,
         data[args.target],
         decision_policy=policy,
+        groups=data[args.group_column] if args.group_column is not None else None,
     )
     print(result.summary())
     if args.json:

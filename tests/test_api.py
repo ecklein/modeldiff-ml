@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -118,6 +120,65 @@ def test_group_strategy_is_recorded_and_used_by_public_api(
     assert report.split["group_count"] == 20
     assert report.discovery_count + report.validation_count == len(X)
     assert report.to_dict()["split"] == report.split
+
+
+@pytest.mark.parametrize("stable", [False, True])
+def test_group_strategy_does_not_mistake_group_noise_for_regressions(
+    fast_config: ModelDiffConfig, stable: bool
+) -> None:
+    compare = modeldiff.compare_stable_predictions if stable else modeldiff.compare_predictions
+    options = (
+        {"stability_config": modeldiff.StabilityConfig(n_resamples=4)} if stable else {}
+    )
+    group_count, size, false_reports = 80, 15, 0
+    groups = np.repeat(np.arange(group_count), size)
+    n = len(groups)
+    for seed in range(12):
+        # Groups differ, but the models are equally good on average in every region.
+        rng = np.random.default_rng(seed)
+        delta = rng.normal(0, 0.7, group_count)[groups] + rng.normal(0, 0.7, n)
+        X = pd.DataFrame(rng.normal(size=(group_count, 2))[groups], columns=["a", "b"])
+        report = compare(
+            np.full(n, 20.0),
+            20 + delta,
+            X,
+            np.zeros(n),
+            "regression",
+            "mae",
+            config=fast_config,
+            validation_strategy="group",
+            groups=groups,
+            **options,
+        )
+        regions = report.regressions(significant_only=True)
+        regions += report.improvements(significant_only=True)
+        false_reports += bool(regions)
+    # Row-level inference reports a false region for most of these seeds.
+    assert false_reports <= 2
+
+
+def test_group_strategy_warns_about_few_groups_and_serializes(
+    fast_config: ModelDiffConfig,
+) -> None:
+    n = 400
+    X = pd.DataFrame({"x": np.tile(np.arange(20.0), 20)})
+    report = modeldiff.compare_predictions(
+        np.zeros(n),
+        np.where(X["x"] > 12, 1.0, 0.0),
+        X,
+        np.zeros(n),
+        "regression",
+        "mae",
+        config=fast_config,
+        validation_strategy="group",
+        groups=np.repeat([1, 2], n // 2),
+    )
+    assert report.regression_regions
+    assert any("fewer than 10 validation groups" in item for item in report.warnings)
+    assert report.regressions(significant_only=True) == []
+    region = json.loads(report.to_json())["regression_regions"][0]
+    assert region["confidence_interval"] == [None, None]
+    assert report.summary() and report.to_html()
 
 
 def test_null_comparison_reports_no_significant_regions(fast_config: ModelDiffConfig) -> None:

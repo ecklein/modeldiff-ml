@@ -39,6 +39,9 @@ dev = [
 [project.scripts]
 modeldiff-ml = "modeldiff.cli:main"
 
+[tool.hatch.build.targets.sdist]
+exclude = ["/.claude", "/benchmarks", "/CLAUDE.md"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/modeldiff"]
 
